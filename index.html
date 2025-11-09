@@ -1,0 +1,175 @@
+<script type="module">
+    // Import from stable v9.22.0 (fixes channel error and compatibility)
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-app.js";
+    import { getDatabase, ref, onValue, runTransaction } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-database.js";
+    import { getAnalytics } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-analytics.js";
+
+    const firebaseConfig = {
+        apiKey: "AIzaSyBUZhZRF0zlMzNCFt4aY0x2oulFjnFMP1E",
+        authDomain: "gijc-voting-2025-f82f0.firebaseapp.com",
+        databaseURL: "https://gijc-voting-2025-f82f0-default-rtdb.asia-southeast1.firebasedatabase.app",
+        projectId: "gijc-voting-2025-f82f0",
+        storageBucket: "gijc-voting-2025-f82f0.firebasestorage.app",
+        messagingSenderId: "544080007201",
+        appId: "1:544080007201:web:377f1832d82a81634c9360",
+        measurementId: "G-0T73BM5KEH"
+    };
+
+    // Initialize Firebase (fixed initialization)
+    const app = initializeApp(firebaseConfig);
+    const analytics = getAnalytics(app);
+    const db = getDatabase(app);
+
+    let isUpdating = false;
+
+    // Function to sync a single table
+    function syncTable(tableId) {
+        const table = document.getElementById(tableId);
+        if (!table) {
+            console.warn('Table not found:', tableId);
+            return;
+        }
+        const checkboxes = table.querySelectorAll('input[type="checkbox"]');
+        const tableRef = ref(db, `sessions/${tableId}`);
+
+        // Build caches for rows and columns
+        const rowCheckboxes = {};
+        const colCheckboxes = {};
+        checkboxes.forEach(cb => {
+            const row = cb.dataset.row;
+            const col = cb.dataset.col;
+            if (!rowCheckboxes[row]) rowCheckboxes[row] = [];
+            rowCheckboxes[row].push(cb);
+            if (!colCheckboxes[col]) colCheckboxes[col] = [];
+            colCheckboxes[col].push(cb);
+        });
+
+        // Listen for Firebase changes (with error handling for channel issues)
+        try {
+            onValue(tableRef, (snapshot) => {
+                if (isUpdating) return;
+                isUpdating = true;
+                const data = snapshot.val() || {};
+                checkboxes.forEach(cb => {
+                    const key = `${cb.dataset.col}-${cb.dataset.row}`;
+                    const newChecked = data[key] || false;
+                    if (cb.checked !== newChecked) {
+                        cb.checked = newChecked;
+                        // Update UI without triggering change event
+                        const tr = cb.closest('tr');
+                        updateRowUI(tr, rowCheckboxes[cb.dataset.row]);
+                    }
+                });
+                isUpdating = false;
+            }, (error) => {
+                console.error('onValue error:', error); // Handle channel close or other errors
+            });
+        } catch (error) {
+            console.error('Listener setup failed:', error);
+        }
+
+        // Handle checkbox changes with transaction
+        checkboxes.forEach(cb => {
+            cb.addEventListener('change', function (e) {
+                if (isUpdating) return;
+                isUpdating = true;
+
+                const col = parseInt(e.target.dataset.col);
+                const row = parseInt(e.target.dataset.row);
+                const tr = e.target.closest('tr');
+
+                // Local single-select logic (uncheck other rows in same column)
+                colCheckboxes[col].forEach(otherCb => {
+                    if (otherCb !== e.target && otherCb.checked) {
+                        otherCb.checked = false;
+                    }
+                });
+
+                // Local capacity check (max 1 per meeting)
+                const localCheckedCount = rowCheckboxes[row].filter(c => c.checked).length;
+                if (e.target.checked && localCheckedCount > 1) {
+                    e.target.checked = false;
+                    tr.classList.add('overbooked');
+                    setTimeout(() => tr.classList.remove('overbooked'), 2000);
+                    alert('该会议已满员（最多1人）！请选择其他。');
+                    isUpdating = false;
+                    return;
+                }
+
+                // Update local UI
+                updateRowUI(tr, rowCheckboxes[row]);
+
+                // Use transaction for atomic update (server-side validation)
+                runTransaction(tableRef, (currentData) => {
+                    if (currentData === null) currentData = {};
+                    const data = { ...currentData }; // Clone current data
+
+                    // Apply single-select: set other rows in column to false
+                    colCheckboxes[col].forEach(otherCb => {
+                        const otherRow = otherCb.dataset.row;
+                        const otherKey = `${col}-${otherRow}`;
+                        if (otherRow !== row.toString()) {
+                            data[otherKey] = false;
+                            otherCb.checked = false; // Sync local state
+                        }
+                    });
+
+                    // Apply current change
+                    const targetKey = `${col}-${row}`;
+                    data[targetKey] = e.target.checked;
+
+                    // Server-side capacity check
+                    let serverCheckedCount = 0;
+                    rowCheckboxes[row].forEach(otherCb => {
+                        const otherCol = otherCb.dataset.col;
+                        const otherKey = `${otherCol}-${row}`;
+                        if (data[otherKey]) serverCheckedCount++;
+                    });
+
+                    if (e.target.checked && serverCheckedCount > 1) {
+                        // Conflict: rollback locally
+                        e.target.checked = false;
+                        updateRowUI(tr, rowCheckboxes[row]);
+                        return undefined; // Abort transaction
+                    }
+
+                    console.log('Transaction committed for', targetKey);
+                    return data; // Commit new data
+                }, { maxRetries: 3 }) // Retry up to 3 times on conflict
+                    .then((result) => {
+                        if (result.committed) {
+                            console.log('Transaction successful');
+                        } else {
+                            console.warn('Transaction aborted (conflict resolved via retry)');
+                        }
+                        isUpdating = false;
+                    }).catch((err) => {
+                        console.error('Transaction error:', err);
+                        isUpdating = false;
+                    });
+            });
+        });
+    }
+
+    // Utility function to update row UI
+    function updateRowUI(tr, rowCbs) {
+        const checkedCount = rowCbs.filter(c => c.checked).length;
+        const countCell = tr.querySelector('.count');
+        if (countCell) {
+            countCell.textContent = checkedCount > 0 ? checkedCount : '-';
+        }
+        if (checkedCount === 1) {
+            tr.classList.add('full');
+            tr.classList.remove('overbooked');
+        } else {
+            tr.classList.remove('full', 'overbooked');
+        }
+    }
+
+    // Initialize all tables on DOM load
+    document.addEventListener('DOMContentLoaded', () => {
+        document.querySelectorAll('table').forEach(t => {
+            if (t.id) syncTable(t.id);
+        });
+    });
+</script>
